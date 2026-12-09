@@ -3,9 +3,10 @@
 //   START<TAB>app=zoom.us<TAB>window=Zoom Meeting<TAB>title=SDK Sync<TAB>attendees=Priya, Arjun
 //   STOP
 //
-// The microphone is the trigger and an on-screen meeting window is the
-// confirmation. The microphone alone is not enough: Voice Memos, Siri and
-// QuickTime all open it, and none of them is a meeting.
+// The microphone is the trigger. The confirmation is an on-screen meeting
+// window, or an app on the microphone that opens it only for a call. The
+// microphone alone is not enough: Voice Memos, Siri and QuickTime all open
+// it, and none of them is a meeting.
 //
 // The calendar only supplies the title and the attendees. A denied calendar
 // permission degrades the event, it never stops detection.
@@ -59,6 +60,76 @@ func classifyWindow(owner: String, name: String) -> Bool {
     }
 
     return false
+}
+
+/// A process on the microphone. A browser or an Electron app captures audio
+/// in a helper it started, so the parent's pid is the one that owns windows.
+struct MicHolder: Equatable {
+    let bundleID: String
+    let pid: pid_t
+    let parentPID: pid_t
+
+    func owns(_ window: ScreenWindow) -> Bool {
+        window.ownerPID == pid || window.ownerPID == parentPID
+    }
+}
+
+struct ScreenWindow: Equatable {
+    let owner: String
+    let ownerPID: pid_t
+    let name: String
+}
+
+/// Apps that open the microphone only for a call. A Slack huddle runs inside
+/// the main Slack window, which is named after the channel on show, so no
+/// window rule can see it. Zoom names its window "Zoom Meeting" only in some
+/// versions and layouts.
+let callOnlyApps: [(bundlePrefix: String, owner: String, name: String)] = [
+    ("com.tinyspeck.slackmacgap", "Slack", "Slack huddle"),
+    ("us.zoom.", "zoom.us", "Zoom Meeting"),
+]
+
+/// The meeting behind the microphone, or nil when nothing says there is one.
+func findMeeting(holders: [MicHolder], windows: [ScreenWindow]) -> MeetingWindow? {
+    if let window = windows.first(where: { classifyWindow(owner: $0.owner, name: $0.name) }) {
+        return MeetingWindow(owner: window.owner, name: window.name)
+    }
+    for holder in holders {
+        if let app = callOnlyApps.first(where: { holder.bundleID.hasPrefix($0.bundlePrefix) }) {
+            return MeetingWindow(owner: app.owner, name: app.name)
+        }
+    }
+    // Teams on the web keeps "Microsoft Teams" in every tab title, idle or
+    // not, so the tab counts only while its own browser holds the microphone.
+    let teamsTab = windows.first { window in
+        window.name.range(of: "Microsoft Teams", options: .caseInsensitive) != nil
+            && holders.contains { $0.owns(window) }
+    }
+    return teamsTab.map { MeetingWindow(owner: $0.owner, name: $0.name) }
+}
+
+/// Says once per stretch of microphone use that something holds it and no
+/// rule calls it a meeting, so a missed call is seen while it is still on.
+struct MissedCallNotice {
+    static let after: TimeInterval = 30
+
+    private var since: Date?
+    private var said = false
+
+    mutating func update(unmatched: Bool, now: Date) -> Bool {
+        guard unmatched else {
+            since = nil
+            said = false
+            return false
+        }
+        guard let since else {
+            self.since = now
+            return false
+        }
+        guard !said, now.timeIntervalSince(since) >= Self.after else { return false }
+        said = true
+        return true
+    }
 }
 
 /// Decides when a meeting starts and stops. Pure on purpose: no timers, no
@@ -223,12 +294,36 @@ final class MicMonitor {
         self.onChange = onChange
     }
 
-    /// True while some process that could be a meeting holds the microphone.
-    func isActive() -> Bool {
+    /// Every process on the microphone that could be a meeting.
+    func holders() -> [MicHolder] {
         followDefaultDevice()
-        return Self.audioProcesses().contains { process in
-            Self.isOnInput(process) && Self.countsAsMeeting(Self.bundleID(process))
+        return Self.audioProcesses().compactMap { process in
+            guard Self.isOnInput(process) else { return nil }
+            let bundleID = Self.bundleID(process)
+            guard Self.countsAsMeeting(bundleID) else { return nil }
+            let pid = Self.pid(process)
+            return MicHolder(bundleID: bundleID, pid: pid, parentPID: Self.parentPID(of: pid))
         }
+    }
+
+    private static func pid(_ process: AudioObjectID) -> pid_t {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var pid = pid_t(-1)
+        var size = UInt32(MemoryLayout<pid_t>.size)
+        let status = AudioObjectGetPropertyData(process, &address, 0, nil, &size, &pid)
+        return status == noErr ? pid : -1
+    }
+
+    private static func parentPID(of pid: pid_t) -> pid_t {
+        guard pid > 0 else { return -1 }
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return -1 }
+        return info.kp_eproc.e_ppid
     }
 
     /// Keeps the wake-up listener on whichever device macOS now calls default.
@@ -316,22 +411,20 @@ final class MicMonitor {
 
 // MARK: - Windows
 
-/// The first on-screen window that looks like a live meeting.
-func currentMeetingWindow() -> MeetingWindow? {
+/// Every on-screen window, front to back.
+func onScreenWindows() -> [ScreenWindow] {
     guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else {
-        return nil
+        return []
     }
-    for window in windows {
-        let owner = window[kCGWindowOwnerName as String] as? String ?? ""
+    return windows.map { window in
         // Without Screen Recording permission macOS hides every window name,
         // and then no rule can match. `--check-permission` is how `qn doctor`
         // asks, so the answer comes from this binary rather than a guess.
-        let name = window[kCGWindowName as String] as? String ?? ""
-        if classifyWindow(owner: owner, name: name) {
-            return MeetingWindow(owner: owner, name: name)
-        }
+        ScreenWindow(
+            owner: window[kCGWindowOwnerName as String] as? String ?? "",
+            ownerPID: window[kCGWindowOwnerPID as String] as? pid_t ?? -1,
+            name: window[kCGWindowName as String] as? String ?? "")
     }
-    return nil
 }
 
 // MARK: - Calendar
@@ -573,6 +666,44 @@ func runSelfTest() -> Int32 {
         check("not a meeting window: \(owner) / \(name)", !classifyWindow(owner: owner, name: name))
     }
 
+    // Who is on the microphone, joined to what is on screen.
+    let brave = MicHolder(bundleID: "com.brave.Browser.helper", pid: 813, parentPID: 700)
+    let slack = MicHolder(bundleID: "com.tinyspeck.slackmacgap.helper", pid: 5471, parentPID: 5466)
+    let memosHolder = MicHolder(bundleID: "com.apple.VoiceMemos", pid: 900, parentPID: 1)
+    let teamsTab = ScreenWindow(owner: "Brave Browser", ownerPID: 700, name: "Weekly sync | Microsoft Teams")
+    let slackMain = ScreenWindow(owner: "Slack", ownerPID: 5466, name: "sdk-team (Channel) - RudderStack - Slack")
+
+    check("a Slack huddle is a meeting with no huddle window",
+          findMeeting(holders: [slack], windows: [slackMain])
+            == MeetingWindow(owner: "Slack", name: "Slack huddle"))
+    check("a Slack huddle window keeps its own title",
+          findMeeting(holders: [slack], windows: [ScreenWindow(owner: "Slack", ownerPID: 5466, name: "Huddle in #sdk-team")])
+            == MeetingWindow(owner: "Slack", name: "Huddle in #sdk-team"))
+    check("Zoom on the microphone is a meeting with no meeting window",
+          findMeeting(holders: [MicHolder(bundleID: "us.zoom.xos", pid: 400, parentPID: 1)], windows: [])
+            == MeetingWindow(owner: "zoom.us", name: "Zoom Meeting"))
+    check("a Teams tab is a meeting while its browser holds the microphone",
+          findMeeting(holders: [brave], windows: [teamsTab])
+            == MeetingWindow(owner: "Brave Browser", name: "Weekly sync | Microsoft Teams"))
+    check("a Teams tab is not a meeting while another app holds the microphone",
+          findMeeting(holders: [memosHolder], windows: [teamsTab]) == nil)
+    check("a browser on the microphone with no call tab is not a meeting",
+          findMeeting(holders: [brave], windows: [ScreenWindow(owner: "Brave Browser", ownerPID: 700, name: "GitHub")]) == nil)
+    check("Google Meet still needs no holder match",
+          findMeeting(holders: [memosHolder], windows: [ScreenWindow(owner: "Google Chrome", ownerPID: 1, name: "Meet - SDK Sync")])
+            == MeetingWindow(owner: "Google Chrome", name: "Meet - SDK Sync"))
+
+    // The notice about a call nobody recognised.
+    var notice = MissedCallNotice()
+    check("an unrecognised holder is not reported at once", notice.update(unmatched: true, now: t0) == false)
+    check("nor before thirty seconds", notice.update(unmatched: true, now: at(29)) == false)
+    check("it is reported at thirty seconds", notice.update(unmatched: true, now: at(30)) == true)
+    check("and only once", notice.update(unmatched: true, now: at(90)) == false)
+    _ = notice.update(unmatched: false, now: at(91))
+    _ = notice.update(unmatched: true, now: at(92))
+    check("the next stretch of microphone use is reported again",
+          notice.update(unmatched: true, now: at(122)) == true)
+
     // Event formatting.
     check("a start line carries the calendar fields",
           startLine(window: zoom, title: "SDK Sync", attendees: ["Priya", "Arjun"])
@@ -597,6 +728,7 @@ final class Watcher {
     private let calendar = CalendarLookup()
     private let queue = DispatchQueue(label: "qn.watcher")
     private var machine = MeetingStateMachine()
+    private var missedCall = MissedCallNotice()
     private var monitor: MicMonitor!
     private var timer: DispatchSourceTimer?
 
@@ -622,11 +754,24 @@ final class Watcher {
 
     private func tick() {
         let now = Date()
-        let micActive = monitor.isActive()
+        let holders = monitor.holders()
+        let micActive = !holders.isEmpty
         // The window list is the expensive call, so only ask for it when the
         // microphone says something might be happening.
-        let window = micActive ? currentMeetingWindow() : nil
+        let windows = micActive ? onScreenWindows() : []
+        let window = micActive ? findMeeting(holders: holders, windows: windows) : nil
         let ignoreActive = ignoreWhile.map { FileManager.default.fileExists(atPath: $0) } ?? false
+
+        // The titles make the next missing rule a fact, not a guess. They go
+        // to this terminal only, never into a note.
+        if missedCall.update(unmatched: micActive && window == nil && !ignoreActive && !machine.inMeeting, now: now) {
+            for holder in holders {
+                let titles = windows.filter { holder.owns($0) && !$0.name.isEmpty }.map(\.name)
+                note("\(holder.bundleID) is on the microphone, and no rule calls it a meeting."
+                     + " Its windows: \(titles.isEmpty ? "none on screen" : titles.joined(separator: " | "))."
+                     + " If this is a call, run: qn record")
+            }
+        }
         // Taken away as it is read. A request that arrives between meetings has
         // nothing to stop, and must not stop the next one instead.
         var stopRequested = false

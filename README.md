@@ -45,6 +45,11 @@ first use.
 ./qn stop                               # end this recording, keep watching
 ```
 
+`watch` detects Zoom, Slack huddles, Google Meet in any browser, Teams in the
+app or in Chrome, Brave and other Chromium browsers, and Webex. When something
+holds the microphone for 30 seconds and is not one of these, the watch prints
+one line that names it, so a missed call is seen while it is still on.
+
 `watch` starts recording the moment a call begins, then asks how to handle it.
 The recording never waits for your answer, so you never lose the first minute.
 Back-to-back calls become separate meetings, and the notes for one are written
