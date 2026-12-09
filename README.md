@@ -15,7 +15,7 @@ brew install ffmpeg whisper-cpp
 make install
 ```
 
-`make install` builds the binaries, downloads the models (~466 MB), puts `qn`
+`make install` builds the binaries, downloads the models (~575 MB), puts `qn`
 on your PATH, and runs `qn doctor`. Then `qn` works from any folder:
 
 The models go in `~/.local/share/quiet-notetaker/models`, not in the checkout.
@@ -553,7 +553,7 @@ runs and for scripts:
 | `QN_PLAY_WINDOW` | `play_window` | `60` |
 | `QN_MY_NAME` | `my_name` | the full name of your macOS account |
 | `QN_MODEL_DIR` | — | `~/.local/share/quiet-notetaker/models` |
-| `QN_MODEL` | — | `ggml-small.en.bin` in `QN_MODEL_DIR` |
+| `QN_MODEL` | — | `ggml-large-v3-turbo-q5_0.bin` in `QN_MODEL_DIR` |
 | `QN_CLAUDE_MODEL` | — | `opus` — the Claude model that writes the notes |
 | `QN_CONSENT` | — | unset — asks every time. Set to `full`/`local` to stop asking |
 | `QN_CONFIG` | — | `~/.config/quiet-notetaker/config` |
