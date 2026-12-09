@@ -248,6 +248,39 @@ def said(speaker, start_ms, seconds):
             "speaker": speaker}
 
 
+class MeasuringAStretch(unittest.TestCase):
+    """The voiceprint model refuses long audio, so `measure` hands it no more than it takes."""
+
+    class Engine:
+        def __init__(self):
+            self.heard = []
+
+        def create_stream(self):
+            engine = self
+
+            class Stream:
+                def accept_waveform(self, sample_rate, waveform):
+                    engine.heard.append(len(waveform))
+
+                def input_finished(self):
+                    pass
+            return Stream()
+
+        def is_ready(self, stream):
+            return True
+
+        def compute(self, stream):
+            return [0.5, 0.5]
+
+    def test_a_long_stretch_is_measured_from_its_start_only(self):
+        engine = self.Engine()
+        limit = int(diarize.MEASURE_SECONDS * diarize.SAMPLE_RATE)
+        self.assertEqual(diarize.measure(engine, [0.0] * (limit + diarize.SAMPLE_RATE * 60)), [0.5, 0.5])
+        self.assertEqual(diarize.measure(engine, [0.0] * diarize.SAMPLE_RATE), [0.5, 0.5])
+        self.assertEqual(engine.heard, [limit, diarize.SAMPLE_RATE])
+        self.assertEqual(diarize.measure(engine, []), [])
+
+
 class ChoosingAudioForAVoiceprint(unittest.TestCase):
     """`print_ranges` picks which audio represents a voice. No model needed."""
 
