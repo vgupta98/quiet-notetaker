@@ -1068,7 +1068,7 @@ setup_qn() { # setup_qn <outfile> <model-dir> <args...>
 MODELS_A="$SETUP_HOME/models-a"
 setup_qn "$TMPROOT/setup.out" "$MODELS_A" setup
 assert_eq "0" "$CAPTURE_CODE" "qn setup exits 0"
-assert_file "$MODELS_A/ggml-small.en.bin"      "qn setup fetches the speech model"
+assert_file "$MODELS_A/ggml-large-v3-turbo-q5_0.bin"      "qn setup fetches the speech model"
 assert_file "$MODELS_A/ggml-silero-v5.1.2.bin" "qn setup fetches the voice detector"
 assert_missing "$(ls "$MODELS_A")" "onnx" "qn setup alone leaves the voice models out"
 
@@ -1077,10 +1077,19 @@ assert_missing "$(ls "$MODELS_A")" ".part" "no half-written file is left behind"
 
 # Running it again must not download anything a second time.
 printf 'kept
-' > "$MODELS_A/ggml-small.en.bin"
+' > "$MODELS_A/ggml-large-v3-turbo-q5_0.bin"
 setup_qn "$TMPROOT/setup2.out" "$MODELS_A" setup
-assert_eq "kept" "$(cat "$MODELS_A/ggml-small.en.bin")" "a model already there is left alone"
+assert_eq "kept" "$(cat "$MODELS_A/ggml-large-v3-turbo-q5_0.bin")" "a model already there is left alone"
 assert_contains "$(cat "$TMPROOT/setup2.out")" "already here" "and it says so"
+
+# An upgrade that changes the model must stop the watch before a meeting, not after it.
+MODELS_OLD="$SETUP_HOME/models-old"
+mkdir -p "$MODELS_OLD"
+printf 'old\n' > "$MODELS_OLD/ggml-small.en.bin"
+capture 10 "$TMPROOT/watch-no-model.out" env PATH="$STUB:$PATH" QN_NOTES_DIR="$QN_NOTES_DIR" \
+  QN_MODEL_DIR="$MODELS_OLD" QN_WATCHER=/nonexistent /bin/bash "$QN" watch
+assert_eq "1" "$CAPTURE_CODE" "qn watch refuses to start without the speech model"
+assert_contains "$(cat "$TMPROOT/watch-no-model.out")" "run: qn setup" "and says how to get it"
 
 # --voices adds the three that voice grouping needs.
 MODELS_B="$SETUP_HOME/models-b"
@@ -1170,7 +1179,7 @@ assert_contains "$mic_out" "notes:" "doctor --mic still reports the setup"
 
 # "doctor sync" is a fine meeting title once you ask for a recording by name.
 capture 20 "$TMPROOT/mic-title.out" env PATH="$STUB:$PATH" QN_NOTES_DIR="$QN_NOTES_DIR" \
-  QN_DRY_RUN=1 /bin/bash "$QN" record doctor sync
+  QN_MODEL="$QN" QN_DRY_RUN=1 /bin/bash "$QN" record doctor sync
 assert_contains "$(cat "$TMPROOT/mic-title.out")" "id=" "a meeting called 'doctor sync' still records"
 
 # A near miss of a subcommand must never be mistaken for a recording.

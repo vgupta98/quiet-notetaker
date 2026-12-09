@@ -86,7 +86,9 @@ watch_cleanup
 
 
 def run_qn(*args, env=None, notes=None):
-    environment = {**os.environ, "QN_DRY_RUN": "1", "QN_NOTES_DIR": notes or "/tmp/qn-nonexistent"}
+    # Any file that exists stands in for the speech model, so dispatch does not depend on this Mac's models.
+    environment = {**os.environ, "QN_DRY_RUN": "1", "QN_NOTES_DIR": notes or "/tmp/qn-nonexistent",
+                   "QN_MODEL": __file__}
     environment.update(env or {})
     return subprocess.run([str(QN), *args], capture_output=True, text=True, env=environment)
 
