@@ -118,6 +118,9 @@ assert_contains "$full_text" "warnings: []" "frontmatter has warnings"
 for heading in "Summary" "Decisions" "My action items" "Their action items" "Open questions"; do
   assert_contains "$full_text" "## $heading" "section: $heading"
 done
+for heading in "Summary" "Discussion" "Decisions" "My action items" "Their action items" "Open questions"; do
+  assert_contains "$(cat "$ROOT/prompt.md")" "## $heading" "prompt.md asks for the $heading section of SPEC.md"
+done
 assert_contains "$full_text" "## Transcript" "note has a transcript block"
 assert_contains "$full_text" "- [ ] " "note has an open action item"
 assert_contains "$full_text" "- [x] " "note has a done action item"
