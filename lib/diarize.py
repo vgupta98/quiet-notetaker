@@ -70,6 +70,9 @@ THREADS = 4
 # What `to_wav` produces, and what both models expect.
 SAMPLE_RATE = 16000
 
+# The voiceprint model fails on longer audio, and one long monologue failed the whole meeting.
+MEASURE_SECONDS = 120.0
+
 LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 SEGMENTATION_MODEL = "segmentation.onnx"
@@ -335,11 +338,11 @@ def extractor():
 
 
 def measure(engine, audio) -> list[float]:
-    """One vector for one piece of audio. Empty when there is too little."""
-    if audio.size == 0:
+    """One vector for one piece of audio, from its first MEASURE_SECONDS. Empty when there is too little."""
+    if len(audio) == 0:
         return []
     stream = engine.create_stream()
-    stream.accept_waveform(sample_rate=SAMPLE_RATE, waveform=audio)
+    stream.accept_waveform(sample_rate=SAMPLE_RATE, waveform=audio[:int(MEASURE_SECONDS * SAMPLE_RATE)])
     stream.input_finished()
     if not engine.is_ready(stream):
         return []
