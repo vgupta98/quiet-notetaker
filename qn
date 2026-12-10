@@ -635,17 +635,20 @@ for w in json.load(sys.stdin)["warnings"]:
     require_existing_words "$work"
     step "reusing the words from last time"
   else
-    # Before transcription, so a slow model does not delay the audio check, and
-    # so merge.py finds speakers.json already written.
+    # The two steps share nothing until merge.py, so the wait is the longer of them, not their sum.
+    local grouping=""
     if [ "$DIARIZE" = "yes" ] && [ -x "$VENV_PYTHON" ] && [ -f "$MODEL_DIR/segmentation.onnx" ]; then
-      step "grouping voices — this is slower than the transcript"
-      "$VENV_PYTHON" "$HERE/lib/diarize.py" "$work" >/dev/null 2>&1 || \
-        warn "voice grouping failed — the transcript is unaffected"
+      step "grouping voices while the words are transcribed"
+      "$VENV_PYTHON" "$HERE/lib/diarize.py" "$work" >/dev/null 2>&1 &
+      grouping=$!
     fi
 
     step "transcribing"
     transcribe_track "$work" them
     transcribe_track "$work" me
+    if [ -n "$grouping" ] && ! wait "$grouping"; then
+      warn "voice grouping failed — the transcript is unaffected"
+    fi
   fi
   # Who the roster recognises. Re-run on every rebuild, because the roster
   # has learned since, and a voice it could not place last month may have a
