@@ -391,6 +391,30 @@ if qn_has redo; then
   done
   assert_contains "$redo_text" "## Transcript" "qn redo writes a transcript block"
   assert_contains "$redo_text" "[00:03] Them: " "qn redo keeps the transcript lines"
+
+  # Voice grouping runs beside transcription; the slow stub proves the merge waits for it.
+  GROUP_MODELS="$TMPROOT/group-models"
+  mkdir -p "$GROUP_MODELS" && : > "$GROUP_MODELS/segmentation.onnx"
+  cat > "$TMPROOT/slow-grouper" <<'STUBEOF'
+#!/bin/bash
+sleep 2
+printf '[{"start_ms":0,"end_ms":600000,"speaker":"A"}]' > "$2/speakers.json"
+STUBEOF
+  printf '#!/bin/bash\nexit 1\n' > "$TMPROOT/failing-grouper"
+  chmod +x "$TMPROOT/slow-grouper" "$TMPROOT/failing-grouper"
+  grouped_redo() { # grouped_redo <slow|failing>
+    rm -f "$redo_dir/speakers.json" "$QN_NOTES_DIR/$FULL_ID.md"
+    capture 60 "$TMPROOT/redo-$1.out" env PATH="$STUB:$PATH" QN_NOTES_DIR="$QN_NOTES_DIR" \
+      QN_MODEL="$TMPROOT/model.bin" QN_VAD_MODEL="$TMPROOT/no-vad.bin" QN_MODEL_DIR="$GROUP_MODELS" \
+      QN_DIARIZE=yes QN_VENV_PYTHON="$TMPROOT/$1-grouper" /bin/bash "$QN" redo "$redo_dir"
+    assert_eq "0" "$CAPTURE_CODE" "qn redo exits 0 with a $1 voice grouper"
+  }
+  grouped_redo slow
+  assert_contains "$(cat "$QN_NOTES_DIR/$FULL_ID.md")" "[00:03] Them A: " "the transcript waits for voice grouping"
+  grouped_redo failing
+  assert_contains "$(cat "$TMPROOT/redo-failing.out")" "voice grouping failed" "a failed grouping is reported"
+  assert_contains "$(cat "$QN_NOTES_DIR/$FULL_ID.md")" "[00:03] Them: " "and the transcript is still written"
+  rm -f "$redo_dir/speakers.json"
 else
   fail "qn redo" "no redo subcommand in qn"
 fi
