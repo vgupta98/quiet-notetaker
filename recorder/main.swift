@@ -185,15 +185,13 @@ final class TrackWriter {
 
 // MARK: - Stream plumbing
 
-final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
+final class Sink: NSObject, SCStreamOutput {
     private let system: TrackWriter
     private let mic: TrackWriter
-    private let stopper: StopWaiter
 
-    init(system: TrackWriter, mic: TrackWriter, stopper: StopWaiter) {
+    init(system: TrackWriter, mic: TrackWriter) {
         self.system = system
         self.mic = mic
-        self.stopper = stopper
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -203,12 +201,72 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
         default: break
         }
     }
+}
 
-    /// ScreenCaptureKit has given up. No more samples will arrive on either
-    /// track, so end the run and keep what was captured. Waiting instead
-    /// records nothing and delays the notes until someone notices.
+/// After a stopped stream, the display to move to; nil while ours is still there, so another cause ends the run.
+func nextDisplayID(present: [CGDirectDisplayID], capturing: CGDirectDisplayID) -> CGDirectDisplayID? {
+    guard !present.contains(capturing) else { return nil }
+    return present.first
+}
+
+/// Owns the live stream; an unplugged monitor or a closed lid must not end a meeting that goes on.
+final class Capture: NSObject, SCStreamDelegate {
+    private let config: SCStreamConfiguration
+    private let sink: Sink
+    private let stopper: StopWaiter
+    private let systemQueue = DispatchQueue(label: "qn.sys")
+    private let micQueue = DispatchQueue(label: "qn.mic")
+    private let lock = NSLock()
+    private var stream: SCStream?
+    private var displayID: CGDirectDisplayID = kCGNullDirectDisplay
+
+    init(config: SCStreamConfiguration, sink: Sink, stopper: StopWaiter) {
+        self.config = config
+        self.sink = sink
+        self.stopper = stopper
+    }
+
+    func start(on display: SCDisplay) async throws {
+        let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+        let stream = SCStream(filter: filter, configuration: config, delegate: self)
+        try stream.addStreamOutput(sink, type: .audio, sampleHandlerQueue: systemQueue)
+        try stream.addStreamOutput(sink, type: .microphone, sampleHandlerQueue: micQueue)
+        try await stream.startCapture()
+        lock.withLock {
+            self.stream = stream
+            displayID = display.displayID
+        }
+    }
+
+    func stop() async {
+        let live = lock.withLock { stream }
+        try? await live?.stopCapture()
+    }
+
+    /// Waiting on a dead stream records nothing and delays the notes, so move on or end the run.
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         note("stream stopped: \(error.localizedDescription)")
+        guard !stopper.hasStopped else { return }
+        let lost = lock.withLock { displayID }
+        Task {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                let present = content.displays.map(\.displayID)
+                guard let next = nextDisplayID(present: present, capturing: lost),
+                      let display = content.displays.first(where: { $0.displayID == next }) else {
+                    end()
+                    return
+                }
+                try await start(on: display)
+                note("its display went away — recording on through another one")
+            } catch {
+                note("could not move to another display: \(error.localizedDescription)")
+                end()
+            }
+        }
+    }
+
+    private func end() {
         if stopper.stop() { note("ending the recording — keeping what was captured so far") }
     }
 }
@@ -365,6 +423,12 @@ func runSelfTest() -> Int32 {
     check("early samples count as loss too",
           lossReport(track: "me.m4a", stats: TrackStats(appended: 100, dropped: 0, early: 2)) != nil)
 
+    check("a lost display moves the capture to one that is left",
+          nextDisplayID(present: [1], capturing: 2) == 1)
+    check("a display still there means another cause, so the run ends",
+          nextDisplayID(present: [1, 2], capturing: 2) == nil)
+    check("no display left ends the run", nextDisplayID(present: [], capturing: 2) == nil)
+
     // A dead capture ends the run, the same way a signal does. This is what
     // `didStopWithError` calls, and it must be safe to call twice: both
     // ScreenCaptureKit and the watch can ask within the same moment.
@@ -426,18 +490,12 @@ func record(into directory: URL) async throws {
     let shared = SharedStart()
     let system = try TrackWriter(url: directory.appendingPathComponent("them.m4a"), shared: shared)
     let mic = try TrackWriter(url: directory.appendingPathComponent("me.m4a"), shared: shared)
-    // Armed before the stream exists, because the sink needs it: a capture that
-    // dies has to be able to end the run.
+    // Armed before the stream exists, because the capture needs it: a stream
+    // that dies has to be able to end the run.
     let stopper = StopWaiter()
     stopper.arm()
-    let sink = Sink(system: system, mic: mic, stopper: stopper)
-
-    let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
-    let stream = SCStream(filter: filter, configuration: config, delegate: sink)
-    try stream.addStreamOutput(sink, type: .audio, sampleHandlerQueue: DispatchQueue(label: "qn.sys"))
-    try stream.addStreamOutput(sink, type: .microphone, sampleHandlerQueue: DispatchQueue(label: "qn.mic"))
-
-    try await stream.startCapture()
+    let capture = Capture(config: config, sink: Sink(system: system, mic: mic), stopper: stopper)
+    try await capture.start(on: display)
 
     let startedAt = Date()
     let ticker = DispatchSource.makeTimerSource(queue: .global())
@@ -454,7 +512,7 @@ func record(into directory: URL) async throws {
     ticker.cancel()
     FileHandle.standardError.write("\r\u{1B}[K".data(using: .utf8)!)
 
-    try? await stream.stopCapture()
+    await capture.stop()
     system.finish()
     mic.finish()
 
