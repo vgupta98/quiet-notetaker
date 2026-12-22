@@ -313,12 +313,15 @@ wait_for_consent() {
 # arrive after the meeting ended, by which time the next one is already
 # recording, and that one must not be stopped.
 discard_recording() {
-  local work="$1" lock="$REC_DIR/.recording"
+  local work="$1" lock="$REC_DIR/.recording" note
+  note="$NOTES_DIR/$(basename "$1").md"
   if [ "$(cat "$lock" 2>/dev/null)" = "$work" ]; then
     if [ -s "$lock.pid" ]; then kill -TERM "$(cat "$lock.pid")" 2>/dev/null || true; fi
     rm -f "$lock" "$lock.pid"
   fi
   rm -rf "$work"
+  # The dialog outlasts a short meeting, so its transcript can already be in a note.
+  rm -f "$note" "$note.bak"
 }
 
 # Anything we cannot positively read as a decision is held. A crash, a reboot,
@@ -586,7 +589,6 @@ process_recording() {
   sharing="$(read_consent "$work")"
   if [ "$sharing" = "none" ]; then
     discard_recording "$work"
-    rm -f "$note"
     warn "discarded at your request — the audio is gone"
     return 0
   fi

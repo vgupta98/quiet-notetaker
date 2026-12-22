@@ -54,6 +54,7 @@ def finish_recording_script(rec_dir, consent, fingerprint, dies):
     ending = "exit 1" if dies else ":"
     return f"""
 REC_DIR={rec_dir}
+NOTES_DIR={rec_dir}
 wait_for_consent() {{ :; }}
 read_consent() {{ printf '%s' {consent}; }}
 script_fingerprint() {{ printf '%s' {fingerprint}; }}
@@ -75,6 +76,7 @@ def watch_cleanup_script(rec_dir, wait=1):
     """
     return f"""
 REC_DIR={rec_dir}
+NOTES_DIR={rec_dir}
 RECORDER_WAIT={wait}
 warn() {{ printf 'warn: %s\\n' "$1"; }}
 {bash_function("read_consent")}
@@ -498,7 +500,8 @@ class RefusingStopsTheRecordingNow(unittest.TestCase):
         (self.rec / ".recording.pid").write_text(str(self.recorder.pid))
 
     def discard(self):
-        call_helper("discard_recording", str(self.work), env={"REC_DIR": str(self.rec)})
+        call_helper("discard_recording", str(self.work),
+                    env={"REC_DIR": str(self.rec), "NOTES_DIR": str(self.rec)})
 
     def recorder_stopped(self):
         for _ in range(50):
@@ -524,6 +527,18 @@ class RefusingStopsTheRecordingNow(unittest.TestCase):
         self.assertIsNone(self.recorder.poll(), "it stopped the next meeting's recorder")
         self.assertTrue((self.rec / ".recording").exists(), "it took the next meeting's lock")
         self.assertFalse(self.work.exists(), "the refused audio survived")
+
+    def test_a_refusal_after_the_write_up_takes_the_note_too(self):
+        # The note carries the whole transcript, so deleting only the audio kept every word.
+        note = self.rec / f"{self.work.name}.md"
+        backup = self.rec / f"{self.work.name}.md.bak"
+        other = self.rec / "2026-09-04-1800-sdk-sync.md"
+        for path in (note, backup, other):
+            path.write_text("words", encoding="utf-8")
+        self.discard()
+        self.assertFalse(note.exists(), "the refused transcript survived in the note")
+        self.assertFalse(backup.exists(), "the refused notes survived in the backup")
+        self.assertTrue(other.exists(), "it deleted the note of another meeting")
 
 
 class QuittingHonoursTheRefusal(unittest.TestCase):
