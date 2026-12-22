@@ -9,6 +9,7 @@
 //        recorder --self-test      Runs the pure checks and exits.
 
 import AVFoundation
+import CoreAudio
 import CoreMedia
 import Darwin
 import Foundation
@@ -67,6 +68,68 @@ func sampleAction(pts: CMTime, sessionStart: CMTime?, sharedOrigin: CMTime?) -> 
     return SampleAction(startSessionAt: start, writeSample: pts >= start)
 }
 
+// MARK: - One steady format
+
+/// A writer keeps its first sample rate, so a microphone with another rate played at the wrong speed.
+let trackFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+
+/// Turns every sample into `trackFormat`, whichever device it came from.
+final class Resampler {
+    private var converter: AVAudioConverter?
+
+    func convert(_ sample: CMSampleBuffer) -> AVAudioPCMBuffer? {
+        guard let description = sample.formatDescription else { return nil }
+        let source = AVAudioFormat(cmAudioFormatDescription: description)
+        if converter?.inputFormat != source {
+            converter = AVAudioConverter(from: source, to: trackFormat)
+        }
+
+        let frames = AVAudioFrameCount(sample.numSamples)
+        let room = AVAudioFrameCount(Double(frames) * trackFormat.sampleRate / source.sampleRate) + 64
+        guard let converter,
+              let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: frames),
+              let output = AVAudioPCMBuffer(pcmFormat: trackFormat, frameCapacity: room)
+        else { return nil }
+        input.frameLength = frames
+        guard CMSampleBufferCopyPCMDataIntoAudioBufferList(
+            sample, at: 0, frameCount: Int32(frames), into: input.mutableAudioBufferList) == noErr
+        else { return nil }
+
+        var given = false
+        let status = converter.convert(to: output, error: nil) { _, state in
+            state.pointee = given ? .noDataNow : .haveData
+            defer { given = true }
+            return given ? nil : input
+        }
+        return status == .error ? nil : output
+    }
+}
+
+/// The buffer as a sample that starts at `time`.
+func sampleBuffer(from pcm: AVAudioPCMBuffer, at time: CMTime) -> CMSampleBuffer? {
+    var timing = CMSampleTimingInfo(
+        duration: CMTime(value: 1, timescale: CMTimeScale(pcm.format.sampleRate)),
+        presentationTimeStamp: time, decodeTimeStamp: .invalid)
+    var sample: CMSampleBuffer?
+    guard CMSampleBufferCreate(
+        allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
+        formatDescription: pcm.format.formatDescription, sampleCount: CMItemCount(pcm.frameLength),
+        sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+        sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &sample) == noErr,
+        let sample,
+        CMSampleBufferSetDataBufferFromAudioBufferList(
+            sample, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+            flags: 0, bufferList: pcm.audioBufferList) == noErr
+    else { return nil }
+    return sample
+}
+
+/// The silence to add before frame `due`, or later lines move earlier. Under 50 ms is normal jitter.
+func missingFrames(due: Int, written: Int) -> Int {
+    let missing = due - written
+    return missing > Int(trackFormat.sampleRate / 20) ? missing : 0
+}
+
 // MARK: - One audio track on disk
 
 /// How many samples a track kept and how many it lost.
@@ -80,9 +143,8 @@ struct TrackStats {
 
 /// Describes sample loss on one track, or nil when the track kept everything.
 ///
-/// A lost sample keeps its presentation timestamp, so the hole sounds like
-/// silence instead of shortening the file. No downstream health check can see
-/// that, which is why the loss has to be reported here.
+/// A lost sample becomes silence of the same length. No downstream health check
+/// can see that, which is why the loss has to be reported here.
 func lossReport(track: String, stats: TrackStats) -> String? {
     let lost = stats.dropped + stats.early
     guard lost > 0 else { return nil }
@@ -102,7 +164,9 @@ final class TrackWriter {
     private let input: AVAssetWriterInput
     private let queue = DispatchQueue(label: "qn.track")
     private let shared: SharedStart
+    private let resampler = Resampler()
     private var sessionStart: CMTime?
+    private var writtenFrames = 0
     private var counts = TrackStats()
     /// Set inside the queue by `finish`. Without it a sample handler already
     /// blocked on `queue.sync` would append after `markAsFinished`, which
@@ -148,19 +212,49 @@ final class TrackWriter {
                 sessionStart = at
             }
 
-            guard action.writeSample else {
+            guard action.writeSample, let sessionStart else {
                 counts.early += 1
                 return
             }
             // `expectsMediaDataInRealTime` makes a busy encoder say no, so
             // this branch is normal under load and must be counted, not hidden.
-            guard writer.status == .writing, input.isReadyForMoreMediaData else {
+            guard let pcm = resampler.convert(sample),
+                  fillHole(before: pts - sessionStart), write(pcm) else {
                 counts.dropped += 1
                 return
             }
-            input.append(sample)
             counts.appended += 1
         }
+    }
+
+    /// False when the encoder is too busy to catch up yet. The next sample tries again.
+    private func fillHole(before offset: CMTime) -> Bool {
+        let due = Int((offset.seconds * trackFormat.sampleRate).rounded())
+        var missing = missingFrames(due: due, written: writtenFrames)
+        while missing > 0 {
+            let frames = min(missing, Int(trackFormat.sampleRate))
+            guard let silence = AVAudioPCMBuffer(pcmFormat: trackFormat, frameCapacity: AVAudioFrameCount(frames))
+            else { return false }
+            silence.frameLength = AVAudioFrameCount(frames)
+            for channel in UnsafeMutableAudioBufferListPointer(silence.mutableAudioBufferList) {
+                memset(channel.mData, 0, Int(channel.mDataByteSize))
+            }
+            guard write(silence) else { return false }
+            missing -= frames
+        }
+        return true
+    }
+
+    private func write(_ pcm: AVAudioPCMBuffer) -> Bool {
+        guard let sessionStart, writer.status == .writing, input.isReadyForMoreMediaData,
+              let sample = sampleBuffer(
+                from: pcm,
+                at: sessionStart + CMTime(value: CMTimeValue(writtenFrames),
+                                          timescale: CMTimeScale(trackFormat.sampleRate))),
+              input.append(sample)
+        else { return false }
+        writtenFrames += Int(pcm.frameLength)
+        return true
     }
 
     var stats: TrackStats { queue.sync { counts } }
@@ -209,32 +303,104 @@ func nextDisplayID(present: [CGDirectDisplayID], capturing: CGDirectDisplayID) -
     return present.first
 }
 
+private let coreAudio = AudioObjectID(kAudioObjectSystemObject)
+
+private var defaultInputAddress = AudioObjectPropertyAddress(
+    mSelector: kAudioHardwarePropertyDefaultInputDevice,
+    mScope: kAudioObjectPropertyScopeGlobal,
+    mElement: kAudioObjectPropertyElementMain)
+
+/// The id ScreenCaptureKit knows the current default microphone by.
+func defaultMicrophoneID() -> String? {
+    var device = AudioObjectID(kAudioObjectUnknown)
+    var size = UInt32(MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(coreAudio, &defaultInputAddress, 0, nil, &size, &device) == noErr,
+          device != AudioObjectID(kAudioObjectUnknown) else { return nil }
+
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyDeviceUID,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    var id = "" as CFString
+    size = UInt32(MemoryLayout<CFString>.size)
+    let status = withUnsafeMutablePointer(to: &id) {
+        AudioObjectGetPropertyData(device, &address, 0, nil, &size, $0)
+    }
+    return status == noErr ? id as String : nil
+}
+
 /// Owns the live stream; an unplugged monitor or a closed lid must not end a meeting that goes on.
 final class Capture: NSObject, SCStreamDelegate {
-    private let config: SCStreamConfiguration
     private let sink: Sink
     private let stopper: StopWaiter
     private let systemQueue = DispatchQueue(label: "qn.sys")
     private let micQueue = DispatchQueue(label: "qn.mic")
+    private let microphoneQueue = DispatchQueue(label: "qn.default-mic")
     private let lock = NSLock()
     private var stream: SCStream?
     private var displayID: CGDirectDisplayID = kCGNullDirectDisplay
+    private var microphoneID: String?
 
-    init(config: SCStreamConfiguration, sink: Sink, stopper: StopWaiter) {
-        self.config = config
+    init(sink: Sink, stopper: StopWaiter) {
         self.sink = sink
         self.stopper = stopper
     }
 
+    private func configuration(microphone: String?) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        config.capturesAudio = true
+        config.excludesCurrentProcessAudio = true
+        config.sampleRate = 48_000
+        config.channelCount = 2
+        config.captureMicrophone = true
+        config.microphoneCaptureDeviceID = microphone
+        // Video is unused, so ask for the smallest and slowest frames allowed.
+        config.width = 2
+        config.height = 2
+        config.showsCursor = false
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+        return config
+    }
+
     func start(on display: SCDisplay) async throws {
+        let microphone = defaultMicrophoneID()
         let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
-        let stream = SCStream(filter: filter, configuration: config, delegate: self)
+        let stream = SCStream(filter: filter, configuration: configuration(microphone: microphone), delegate: self)
         try stream.addStreamOutput(sink, type: .audio, sampleHandlerQueue: systemQueue)
         try stream.addStreamOutput(sink, type: .microphone, sampleHandlerQueue: micQueue)
         try await stream.startCapture()
         lock.withLock {
             self.stream = stream
             displayID = display.displayID
+            microphoneID = microphone
+        }
+        // A dock takes the display and the microphone away together.
+        useDefaultMicrophone()
+    }
+
+    /// ScreenCaptureKit stays on the microphone it started with, and hears nothing once that one is gone.
+    func followMicrophone() {
+        let status = AudioObjectAddPropertyListenerBlock(coreAudio, &defaultInputAddress, microphoneQueue) { [weak self] _, _ in
+            self?.useDefaultMicrophone()
+        }
+        if status != noErr { note("warning: cannot follow a change of microphone (\(status))") }
+    }
+
+    private func useDefaultMicrophone() {
+        guard let id = defaultMicrophoneID() else { return }
+        let live: SCStream? = lock.withLock {
+            guard id != microphoneID else { return nil }
+            microphoneID = id
+            return stream
+        }
+        guard let live else { return }
+        Task {
+            do {
+                try await live.updateConfiguration(configuration(microphone: id))
+                note("the microphone changed — recording on through the new one")
+            } catch {
+                note("warning: could not move to the new microphone: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -365,8 +531,8 @@ func fail(_ message: String) -> Never {
 
 // MARK: - Self test
 
-/// Exercises the logic that decides where both tracks begin and what the user
-/// is told about lost samples. Everything here is pure: no stream, no writer,
+/// Exercises the logic that decides where both tracks begin, what goes into a
+/// track, and what the user is told about lost samples. It needs no stream and
 /// no microphone, so it runs on any machine with no permissions.
 func runSelfTest() -> Int32 {
     var failures = 0
@@ -410,6 +576,52 @@ func runSelfTest() -> Int32 {
     let broken = sampleAction(pts: .invalid, sessionStart: nil, sharedOrigin: nil)
     check("an unusable timestamp never opens a session", broken.startSessionAt == nil)
     check("an unusable timestamp is not written", !broken.writeSample)
+
+    // Earbuds, a hole, then the built-in microphone.
+    func tone(_ format: AVAudioFormat, from start: Double, to end: Double) -> [CMSampleBuffer] {
+        let step = 0.02
+        return stride(from: start, to: end - step / 2, by: step).compactMap { at in
+            let frames = AVAudioFrameCount(format.sampleRate * step)
+            guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
+            pcm.frameLength = frames
+            for frame in 0..<Int(frames) {
+                let value = sin(2 * .pi * 440 * (at + Double(frame) / format.sampleRate)) / 2
+                pcm.int16ChannelData?[0][frame] = Int16(value * 32_767)
+                pcm.floatChannelData?[0][frame] = Float(value)
+            }
+            return sampleBuffer(from: pcm, at: time(at))
+        }
+    }
+    func loudness(_ audio: AVAudioPCMBuffer, at second: Double) -> [Float] {
+        let first = Int(second * audio.format.sampleRate)
+        return (0..<Int(audio.format.channelCount)).map { channel in
+            (first..<first + 4_800).map { abs(audio.floatChannelData?[channel][$0] ?? 0) }.max() ?? 0
+        }
+    }
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("qn-\(UUID().uuidString).m4a")
+    defer { try? FileManager.default.removeItem(at: url) }
+    if let earbuds = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true),
+       let builtIn = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1),
+       let track = try? TrackWriter(url: url, shared: SharedStart()) {
+        for sample in tone(earbuds, from: 10, to: 12) + tone(builtIn, from: 15, to: 17) {
+            track.append(sample)
+            usleep(2_000)
+        }
+        track.finish()
+        check("a change of microphone loses no sample", track.stats.dropped == 0)
+    }
+    if let file = try? AVAudioFile(forReading: url),
+       let audio = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+       (try? file.read(into: audio)) != nil, audio.frameLength > 48_000 * 6 {
+        let seconds = Double(audio.frameLength) / audio.format.sampleRate
+        check("the track is as long as the call", abs(seconds - 7) < 0.1)
+        check("both sides carry the first microphone", loudness(audio, at: 1).allSatisfy { $0 > 0.3 })
+        check("the hole is silence", loudness(audio, at: 3.5).allSatisfy { $0 < 0.01 })
+        check("the second microphone is heard when it spoke", loudness(audio, at: 5.5).allSatisfy { $0 > 0.3 })
+    } else {
+        check("a track with two microphones can be read back", false)
+    }
+    check("normal jitter needs no silence", missingFrames(due: 48_000 + 960, written: 48_000) == 0)
 
     // Loss reporting.
     check("a clean track reports nothing",
@@ -474,18 +686,6 @@ func record(into directory: URL) async throws {
         fail("no display found — ScreenCaptureKit needs one even for audio-only capture")
     }
 
-    let config = SCStreamConfiguration()
-    config.capturesAudio = true
-    config.excludesCurrentProcessAudio = true
-    config.sampleRate = 48_000
-    config.channelCount = 2
-    config.captureMicrophone = true
-    // Video is unused, so ask for the smallest and slowest frames allowed.
-    config.width = 2
-    config.height = 2
-    config.showsCursor = false
-    config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-
     // One origin for both files, so their timestamps mean the same thing.
     let shared = SharedStart()
     let system = try TrackWriter(url: directory.appendingPathComponent("them.m4a"), shared: shared)
@@ -494,8 +694,9 @@ func record(into directory: URL) async throws {
     // that dies has to be able to end the run.
     let stopper = StopWaiter()
     stopper.arm()
-    let capture = Capture(config: config, sink: Sink(system: system, mic: mic), stopper: stopper)
+    let capture = Capture(sink: Sink(system: system, mic: mic), stopper: stopper)
     try await capture.start(on: display)
+    capture.followMicrophone()
 
     let startedAt = Date()
     let ticker = DispatchSource.makeTimerSource(queue: .global())

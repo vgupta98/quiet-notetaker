@@ -126,6 +126,11 @@ Minutes may exceed 59 (`[104:12]`). Speaker is exactly `Me` or `Them`.
 
 ## Where a line's time comes from
 
+Both tracks run on one clock. The recorder converts every sample to 48 kHz
+stereo and fills a hole with silence, so a lost sample or a change of
+microphone never moves a later line. It follows the default microphone, and it
+moves to another display when its own goes away.
+
 A voice detector finds the speech in each track. `lib/stretches.py` joins
 speech that is less than `GAP_MS` apart into one stretch, and writes each
 stretch as a file of its own. whisper transcribes them one by one. `them.json`
