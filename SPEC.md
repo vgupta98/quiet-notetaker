@@ -613,6 +613,12 @@ because ScreenCaptureKit captures through that daemon. Asking the device
 instead counted our own recorder, so the quiet a stop waits for never came,
 and on the built-in microphone a call never ended.
 
+The app that started the meeting decides its end. Another note taker kept the
+microphone for 26 minutes after a call, and the recording ran on into a video.
+Whoever is still on the microphone when that app leaves cannot start the next
+meeting. A call in Safari has no such app, because the process that holds the
+microphone owns no window, so it ends when the microphone is free.
+
 `qn stop` ends the recording without ending the watch. It writes
 `.recordings/.stop`; the watcher reads that file on its next tick, takes it
 away, and sends STOP. Killing the recorder directly would leave the watcher
