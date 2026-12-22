@@ -7,7 +7,7 @@ Everything in this repo agrees on the shapes below. Change them here first.
 ```
 ~/Meetings/
   2026-08-20-1535-sdk-sync.md          the note. source of truth.
-  2026-08-20-1535-sdk-sync.md.bak      the note before the last write,
+  2026-08-20-1535-sdk-sync.md.bak      the note before the last rebuild,
                                        without its transcript.
   .recordings/2026-08-20-1535-sdk-sync/
       them.m4a  me.m4a  them.json  me.json  transcript.txt  summary.md
@@ -99,6 +99,11 @@ crash cannot leave a shareable meeting. That means its presence says nothing
 about whether anyone has answered, and `consent.answered` is what says so. A
 watch waits `QN_CONSENT_WAIT` seconds, default 90, for that marker after the
 meeting stops, and holds the meeting when it never appears.
+
+The note is yours once it is written. `qn confirm` and `qn skip` change only
+its transcript and its `speaker_map`. A note that you change from
+`sharing: full` stays private: `qn redo` refuses it, and `qn approve` is how
+you send it again.
 
 **Sharing fails closed, everywhere.** A note is indexed only when its
 frontmatter positively reads `sharing: full`. Missing, malformed, unknown,
