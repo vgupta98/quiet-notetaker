@@ -108,6 +108,41 @@ func findMeeting(holders: [MicHolder], windows: [ScreenWindow]) -> MeetingWindow
     return teamsTab.map { MeetingWindow(owner: $0.owner, name: $0.name) }
 }
 
+/// The bundle id prefix of the app in the meeting. Nil for Safari, whose audio process owns no window.
+func findMeetingApp(holders: [MicHolder], windows: [ScreenWindow]) -> String? {
+    for holder in holders where !holder.bundleID.isEmpty {
+        if let app = callOnlyApps.first(where: { holder.bundleID.hasPrefix($0.bundlePrefix) }) {
+            return app.bundlePrefix
+        }
+        let ownsMeeting = windows.contains { window in
+            holder.owns(window) && findMeeting(holders: [holder], windows: [window]) != nil
+        }
+        if ownsMeeting { return holder.bundleID }
+    }
+    return nil
+}
+
+/// Whether a meeting is on the microphone, because another note taker can stay on it after the call.
+struct MeetingMicrophone {
+    private var app: String?
+    private var leftovers: Set<String> = []
+
+    mutating func isActive(holders: [MicHolder], windows: [ScreenWindow], inMeeting: Bool) -> Bool {
+        let ids = Set(holders.map(\.bundleID))
+        leftovers.formIntersection(ids)
+        if !inMeeting && app == nil {
+            app = findMeetingApp(holders: holders, windows: windows)
+        }
+        guard let app else { return !ids.isSubset(of: leftovers) }
+        if ids.contains(where: { $0.hasPrefix(app) }) { return true }
+        if !inMeeting {
+            leftovers = ids
+            self.app = nil
+        }
+        return false
+    }
+}
+
 /// Says once per stretch of microphone use that something holds it and no
 /// rule calls it a meeting, so a missed call is seen while it is still on.
 struct MissedCallNotice {
@@ -693,6 +728,38 @@ func runSelfTest() -> Int32 {
           findMeeting(holders: [memosHolder], windows: [ScreenWindow(owner: "Google Chrome", ownerPID: 1, name: "Meet - SDK Sync")])
             == MeetingWindow(owner: "Google Chrome", name: "Meet - SDK Sync"))
 
+    // Whose microphone decides the end.
+    let zoomHolder = MicHolder(bundleID: "us.zoom.xos", pid: 400, parentPID: 1)
+    let noteTaker = MicHolder(bundleID: "com.example.notetaker.helper", pid: 500, parentPID: 499)
+    let safari = MicHolder(bundleID: "com.apple.WebKit.GPU", pid: 600, parentPID: 1)
+    let meetTab = ScreenWindow(owner: "Brave Browser", ownerPID: 700, name: "Meet - SDK Sync")
+
+    var microphone = MeetingMicrophone()
+    check("the meeting app on the microphone is a live meeting",
+          microphone.isActive(holders: [zoomHolder], windows: [], inMeeting: false))
+    check("a note taker beside it changes nothing",
+          microphone.isActive(holders: [zoomHolder, noteTaker], windows: [], inMeeting: true))
+    check("a note taker alone does not keep the meeting open",
+          !microphone.isActive(holders: [noteTaker], windows: [], inMeeting: true))
+    check("the meeting app coming back keeps the meeting",
+          microphone.isActive(holders: [zoomHolder, noteTaker], windows: [], inMeeting: true))
+    _ = microphone.isActive(holders: [noteTaker], windows: [], inMeeting: true)
+    _ = microphone.isActive(holders: [noteTaker], windows: [], inMeeting: false)
+    check("a note taker left behind does not start a meeting, even with a call tab open",
+          !microphone.isActive(holders: [noteTaker], windows: [meetTab], inMeeting: false))
+    check("the next call starts while the note taker is still there",
+          microphone.isActive(holders: [noteTaker, brave], windows: [meetTab], inMeeting: false))
+    check("and ends with its own browser",
+          !microphone.isActive(holders: [noteTaker], windows: [meetTab], inMeeting: true))
+
+    microphone = MeetingMicrophone()
+    let safariTab = ScreenWindow(owner: "Safari", ownerPID: 650, name: "Meet - SDK Sync")
+    check("a call no holder can be tied to is live while anyone holds the microphone",
+          microphone.isActive(holders: [safari], windows: [safariTab], inMeeting: false)
+            && microphone.isActive(holders: [safari], windows: [], inMeeting: true))
+    check("and ends when the microphone is free",
+          !microphone.isActive(holders: [], windows: [], inMeeting: true))
+
     // The notice about a call nobody recognised.
     var notice = MissedCallNotice()
     check("an unrecognised holder is not reported at once", notice.update(unmatched: true, now: t0) == false)
@@ -728,6 +795,7 @@ final class Watcher {
     private let calendar = CalendarLookup()
     private let queue = DispatchQueue(label: "qn.watcher")
     private var machine = MeetingStateMachine()
+    private var microphone = MeetingMicrophone()
     private var missedCall = MissedCallNotice()
     private var monitor: MicMonitor!
     private var timer: DispatchSourceTimer?
@@ -755,10 +823,10 @@ final class Watcher {
     private func tick() {
         let now = Date()
         let holders = monitor.holders()
-        let micActive = !holders.isEmpty
         // The window list is the expensive call, so only ask for it when the
         // microphone says something might be happening.
-        let windows = micActive ? onScreenWindows() : []
+        let windows = holders.isEmpty ? [] : onScreenWindows()
+        let micActive = microphone.isActive(holders: holders, windows: windows, inMeeting: machine.inMeeting)
         let window = micActive ? findMeeting(holders: holders, windows: windows) : nil
         let ignoreActive = ignoreWhile.map { FileManager.default.fileExists(atPath: $0) } ?? false
 
