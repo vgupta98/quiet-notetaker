@@ -84,7 +84,8 @@ says, and skips the recording in progress. Asking the consent instead hid a
 meeting completely: a `full` answer that arrives after the watch stopped
 waiting leaves no notes and a consent that reads `full`.
 
-"Do not record" stops the recorder as it is clicked and deletes the folder.
+"Do not record" stops the recorder as it is clicked and deletes the folder, and
+the note when the answer arrives after the write-up.
 Acting on it only at the end of the meeting recorded the whole meeting first,
 and a crash in between kept what it had.
 
