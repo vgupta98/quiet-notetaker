@@ -317,6 +317,21 @@ class MeetingIdsAreUnique(unittest.TestCase):
             self.assertEqual(done.stdout.strip(), "2026-08-20-1030-sync-2")
 
 
+class LongTitles(unittest.TestCase):
+    """A calendar title has no length limit and a file name does. The folder
+    could not be made, so the watch exited and recorded nothing after that."""
+
+    def test_the_longest_file_name_fits(self):
+        slug = call_helper("slugify", "long title " * 40)
+        longest = f"2026-01-02-1000-{slug}-99.md.bak.new"
+        self.assertLessEqual(len(longest), 255)
+        self.assertTrue(slug.startswith("long-title-long"))
+
+    def test_a_cut_title_does_not_end_in_a_dash(self):
+        for length in range(190, 210):
+            self.assertFalse(call_helper("slugify", "a" * length + " b").endswith("-"))
+
+
 class VoiceRosterDispatch(unittest.TestCase):
     """`qn voices` and `qn forget` must not be mistaken for meeting titles."""
 
