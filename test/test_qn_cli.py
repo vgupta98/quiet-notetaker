@@ -5,6 +5,7 @@ helpers are extracted from the script itself, so a rename breaks the test
 rather than silently skipping it.
 """
 
+import json
 import pathlib
 import re
 import subprocess
@@ -641,6 +642,76 @@ class StoppingByHand(unittest.TestCase):
         run_qn("stop", notes=str(self.notes))
         time.sleep(0.5)
         self.assertIsNone(recorder.poll(), "qn stop killed the recorder itself")
+
+
+class NamingAVoiceKeepsYourEdits(unittest.TestCase):
+    """The note belongs to the user once it is written.
+
+    `qn confirm` rebuilt the whole note from Claude's summary. That unticked
+    finished action items, and turned a note made private back into a shared one.
+    """
+
+    ID = "2026-01-02-1000-sdk-sync"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.notes = pathlib.Path(self.tmp.name)
+        self.work = self.notes / ".recordings" / self.ID
+        self.work.mkdir(parents=True)
+        self.note = self.notes / f"{self.ID}.md"
+        (self.work / "consent").write_text("full\n")
+        (self.work / "summary.md").write_text("## My action items\n- [ ] send the doc\n")
+        (self.work / "transcript.txt").write_text("[00:00] Them A: hello\n[00:30] Them B: hi\n")
+        (self.work / "them.json").write_text(json.dumps({"transcription": [
+            {"offsets": {"from": 0, "to": 9000}, "text": "hello"},
+            {"offsets": {"from": 30000, "to": 39000}, "text": "hi"}]}))
+        (self.work / "voiceprints.json").write_text(json.dumps({"A": [1.0, 0.0]}))
+        (self.work / "speakers.json").write_text(json.dumps([
+            {"start_ms": 0, "end_ms": 25000, "speaker": "A"},
+            {"start_ms": 30000, "end_ms": 55000, "speaker": "B"}]))
+        self.write_note("full")
+
+    def write_note(self, sharing):
+        self.note.write_text("\n".join([
+            "---", 'title: "SDK Sync"', f"sharing: {sharing}", "capture: ok", "---", "",
+            "# SDK Sync", "", "## My action items", "- [x] send the doc", "- my own line", "",
+            "---", "", "## Transcript", "", "```",
+            "[00:00] Them A: hello", "[00:30] Them B: hi", "```", ""]), encoding="utf-8")
+
+    def qn(self, *args):
+        return run_qn(*args, notes=str(self.notes))
+
+    def test_your_edits_survive_every_name(self):
+        for letter, name in (("A", "Marco"), ("B", "Lena")):
+            done = self.qn("confirm", self.ID, letter, name)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        text = self.note.read_text(encoding="utf-8")
+        self.assertIn("- [x] send the doc\n- my own line\n", text)
+        self.assertIn("[00:00] Marco: hello\n[00:30] Lena: hi\n```\n", text)
+        self.assertIn('speaker_map: ["A: Marco (confirmed)", "B: Lena (confirmed)"]\n', text)
+        self.assertEqual(text.count("speaker_map:"), 1)
+        self.assertTrue((self.notes / ".voices.json").exists(), "a shared meeting taught nothing")
+
+    def test_naming_leaves_the_backup_of_an_earlier_edit_alone(self):
+        backup = self.note.with_name(self.note.name + ".bak")
+        backup.write_text("an earlier edit", encoding="utf-8")
+        self.qn("confirm", self.ID, "A", "Marco")
+        self.assertEqual(backup.read_text(encoding="utf-8"), "an earlier edit")
+
+    def test_a_note_you_made_private_stays_private(self):
+        self.write_note("local")
+        self.qn("confirm", self.ID, "A", "Marco")
+        self.assertIn("sharing: local\n", self.note.read_text(encoding="utf-8"))
+        self.assertFalse((self.notes / ".voices.json").exists(), "a private meeting taught the roster")
+
+    def test_redo_refuses_to_send_a_note_you_made_private(self):
+        self.write_note("local")
+        before = self.note.read_text(encoding="utf-8")
+        done = self.qn("--notes-only", "redo", self.ID)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn(f"qn approve {self.ID}", done.stderr)
+        self.assertEqual(self.note.read_text(encoding="utf-8"), before)
 
 
 class BackupsKeepTheWriting(unittest.TestCase):

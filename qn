@@ -925,8 +925,18 @@ cmd_stop() {
 }
 
 cmd_redo() {
-  local work people="" id
+  local work id
   work="$(resolve_recording "$1")"
+  id="$(basename "$work")"
+  if made_private "$work"; then
+    die "you made $id private in its note — to send it to Claude again, run: qn approve $id"
+  fi
+  rebuild "$work" "${2:-}"
+}
+
+# Writes the notes of a finished recording again, from its audio or its words.
+rebuild() {
+  local work="$1" people="" id
   id="$(basename "$work")"
   # Pruning deletes the audio and keeps the words, so a rebuild is still
   # possible. Only a recording that was never transcribed is beyond help.
@@ -946,7 +956,7 @@ cmd_approve() {
   work="$(resolve_recording "$1")"
   printf 'full\n' > "$work/consent"
   step "sending to claude"
-  cmd_redo "$work"
+  rebuild "$work"
 }
 
 # How long a recording runs, in seconds: its longer track.
@@ -1422,20 +1432,45 @@ unskip_voice() {
   mv "$work/skipped.new" "$work/skipped.txt"
 }
 
+# True when Claude wrote these notes and you have since taken `sharing: full`
+# off the note. Your edit is newer than the answer in the consent file.
+made_private() {
+  local work="$1" note
+  note="$NOTES_DIR/$(basename "$1").md"
+  [ -s "$work/summary.md" ] && [ -f "$note" ] || return 1
+  [ "$(sed -n 's/^sharing: *//p' "$note" | head -1)" != "full" ]
+}
+
+# Puts the current names into a note: its transcript and its speaker_map line.
+# Every other line may hold your own edits, so it stays as it is.
+put_names_in_note() {
+  local work="$1" note="$2"
+  python3 - "$note" "$work/transcript.txt" "$(speaker_map "$work")" > "$note.new" <<'PYEOF'
+import pathlib, sys
+
+note, transcript, voices = sys.argv[1:]
+_, front, body = pathlib.Path(note).read_text(encoding="utf-8").split("---\n", 2)
+kept = [line for line in front.splitlines() if not line.startswith("speaker_map:")]
+if voices != "[]":
+    kept.append(f"speaker_map: {voices}")
+
+written, heading, _ = body.partition("\n## Transcript\n")
+if heading:
+    body = f"{written}{heading}\n```\n{pathlib.Path(transcript).read_text(encoding='utf-8')}```\n"
+print("---\n" + "\n".join(kept) + "\n---\n" + body, end="")
+PYEOF
+  mv "$note.new" "$note"
+}
+
 # The transcript and the note carry the names, so both are rewritten whenever
 # a name changes. Called by `qn confirm` and by `qn skip`.
 rewrite_names() {
-  local work="$1" id="$2" note="$NOTES_DIR/$2.md"
+  local work="$1" note="$NOTES_DIR/$2.md"
   python3 "$HERE/lib/merge.py" "$work" > "$work/transcript.new" \
     && mv "$work/transcript.new" "$work/transcript.txt"
 
   if [ -f "$note" ]; then
-    write_note "$work" "$note" "$(title_from_id "$id")" "$(when_from_id "$id")" \
-               "$(python3 "$HERE/lib/people.py" "$NOTES_DIR" --display \
-                    "$(cat "$work/attendees.txt" 2>/dev/null || true)" 2>/dev/null || true)" \
-               "$(read_consent "$work")" \
-               "$(sed -n 's/^capture: *//p' "$note" | head -1)" \
-               "$(sed -n 's/^warnings: *//p' "$note" | head -1)"
+    put_names_in_note "$work" "$note"
     refresh_index_quietly
   fi
 }
@@ -1478,9 +1513,11 @@ cmd_confirm() {
 
   # The learning step. It reports what it did, including refusing to learn
   # from a meeting you kept to yourself.
-  local learned
+  local learned sharing
+  sharing="$(read_consent "$work")"
+  if made_private "$work"; then sharing=local; fi
   learned="$(python3 "$HERE/lib/voices.py" "$NOTES_DIR" --enrol "$work" "$letter" \
-               "$(read_consent "$work")" "$name" 2>/dev/null || true)"
+               "$sharing" "$name" 2>/dev/null || true)"
 
   # The roster just changed, so the voices you did NOT name are worth another
   # look. One person is often split across letters: naming A frequently names
