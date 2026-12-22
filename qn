@@ -705,9 +705,11 @@ for w in json.load(sys.stdin)["warnings"]:
           fi
           printf '\n\n----- TRANSCRIPT -----\n\n'
           cat "$work/transcript.txt"
-         } | write_notes > "$work/summary.md"; then
+         } | write_notes > "$work/summary.new" || [ ! -s "$work/summary.new" ]; then
+      rm -f "$work/summary.new"
       die "claude failed — the transcript is safe at $work/transcript.txt"
     fi
+    mv "$work/summary.new" "$work/summary.md"
   else
     rm -f "$work/summary.md"
     warn "held on this Mac — run 'qn approve $id' to have the notes written"

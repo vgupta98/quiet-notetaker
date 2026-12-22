@@ -714,6 +714,44 @@ class NamingAVoiceKeepsYourEdits(unittest.TestCase):
         self.assertEqual(self.note.read_text(encoding="utf-8"), before)
 
 
+class AFailedRunKeepsTheSummary(unittest.TestCase):
+    """Claude's output went straight into summary.md, so a run that failed
+    replaced good notes with half a sentence, and `qn pending` saw nothing owed."""
+
+    ID = "2026-01-02-1000-sdk-sync"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.notes = pathlib.Path(self.tmp.name)
+        self.work = self.notes / ".recordings" / self.ID
+        self.work.mkdir(parents=True)
+        (self.work / "consent").write_text("full\n")
+        (self.work / "them.json").write_text(json.dumps({"transcription": [
+            {"offsets": {"from": 0, "to": 9000}, "text": "hello"}]}))
+        self.bin = self.notes / "bin"
+        self.bin.mkdir()
+
+    def redo_with(self, claude):
+        stub = self.bin / "claude"
+        stub.write_text(f"#!/bin/bash\ncat > /dev/null\n{claude}\n")
+        stub.chmod(0o755)
+        return run_qn("--notes-only", "redo", self.ID, notes=str(self.notes),
+                      env={"PATH": f"{self.bin}:{os.environ['PATH']}"})
+
+    def test_the_last_good_summary_survives(self):
+        self.assertEqual(self.redo_with("echo '## Summary'").returncode, 0)
+        for broken in ("echo partial; exit 1", "exit 0"):
+            done = self.redo_with(broken)
+            self.assertNotEqual(done.returncode, 0, "a failed run was reported as notes")
+            self.assertIn("claude failed", done.stderr)
+            self.assertEqual((self.work / "summary.md").read_text(), "## Summary\n")
+
+    def test_a_first_run_that_fails_is_still_waiting(self):
+        self.redo_with("echo partial; exit 1")
+        self.assertIn(self.ID, run_qn("pending", notes=str(self.notes)).stdout)
+
+
 class BackupsKeepTheWriting(unittest.TestCase):
     """The backup exists to save a hand edit. A transcript is not one.
 
